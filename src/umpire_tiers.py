@@ -40,7 +40,7 @@ TOP_SHARE = 0.10
 QUARTER_SHARE = 0.25
 MIDDLE_TIER = 3
 TIER_NAMES = {
-    1: "Elite",
+    1: "Top tier",
     2: "High",
     3: "Average",
     4: "Below average",
