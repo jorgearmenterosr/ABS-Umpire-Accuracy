@@ -11,8 +11,10 @@ Usage:  python src/overturned_by_group.py
 
 from pathlib import Path
 
+import matplotlib.pyplot as plt
 import pandas as pd
 
+import plot_style
 from stats_helpers import wilson_interval
 from umpire_experience import AGE_GROUPS, EXPERIENCE_GROUPS
 
@@ -162,11 +164,65 @@ def build_table(challenges):
     return table
 
 
+def plot_age_kinds(table):
+    """Chart the share overturned by kind of call, 35-44 against 55+."""
+    groups = (("35 to 44", plot_style.SERIES[0]),
+              ("55 and over", plot_style.SERIES[1]))
+    rows = table.loc[table["split"].eq("Age")].set_index(["group", "kind"])
+    fig, ax = plot_style.new_figure(width=9, height=5.6, top=0.76)
+    ax.set_xlim(-0.6, 1.6)
+    ax.set_ylim(0, 85)
+    ax.yaxis.set_major_formatter(lambda value, _: f"{value:.0f}%")
+    offsets = (-0.16, 0.16)
+    for (group, colour), offset in zip(groups, offsets):
+        picked = [rows.loc[(group, kind)] for kind in KINDS.values()]
+        positions = [i + offset for i in range(len(picked))]
+        shares = [row["share_overturned"] * 100 for row in picked]
+        plot_style.rounded_columns(
+            ax, positions, shares, [colour] * len(picked), width=0.3
+        )
+        plot_style.label_columns(
+            ax,
+            positions,
+            shares,
+            [f"{share:.0f}%\n{int(row['overturned']):,} of "
+             f"{int(row['challenges']):,}"
+             for share, row in zip(shares, picked)],
+        )
+        umpires = int(picked[0]["umpires"])
+        ax.plot([], [], color=colour, linewidth=8,
+                label=f"Age {group} ({umpires} umpires)")
+    ax.set_xticks(range(len(KINDS)), list(KINDS.values()), fontsize=11,
+                  color=plot_style.INK)
+    ax.legend(frameon=False, loc="upper left", ncol=2, fontsize=10)
+    strikes = [rows.loc[(g, KINDS["C"]), "share_overturned"] * 100
+               for g, _ in groups]
+    plot_style.add_title(
+        fig,
+        "Umpires 55 and over lose more challenges on called strikes",
+        f"Share of challenged calls overturned, {SEASON}. Called strikes: "
+        f"{strikes[1]:.0f}% against {strikes[0]:.0f}%. Called balls are "
+        "about the same.",
+    )
+    fig.text(
+        0.02,
+        0.02,
+        "Plate umpires with 10 or more plate games, by age on 1 January. "
+        "Kind = the umpire's original call.",
+        fontsize=8.5,
+        color=plot_style.INK_SECONDARY,
+    )
+    path = plot_style.save_figure(fig, f"overturned_by_age_and_kind_{SEASON}")
+    plt.close(fig)
+    print(f"Saved {path}")
+
+
 def main():
     """Build, print and save the overturned-by-group table."""
     challenges = attach_groups(load_challenges())
     table = build_table(challenges)
     table.to_csv(OUTPUT_PATH, index=False)
+    plot_age_kinds(table)
     print(f"Saved {OUTPUT_PATH} ({len(table)} rows)")
     show = table.copy()
     for column in ("share_overturned", "share_low", "share_high",
