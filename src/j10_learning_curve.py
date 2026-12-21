@@ -11,7 +11,12 @@ import pandas as pd
 
 import plot_style
 from stats_helpers import wilson_interval
-
+from umpire_experience import (
+    AGE_GROUPS,
+    BOOTSTRAP_REPS,
+    BOOTSTRAP_SEED,
+    EXPERIENCE_GROUPS,
+)
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 DATA_TABLES = PROJECT_DIR / "data" / "tables"
@@ -27,6 +32,29 @@ MONTHS = range(4, 10)  # April through September
 MONTH_NAMES = {4: "Apr", 5: "May", 6: "Jun", 7: "Jul", 8: "Aug", 9: "Sep"}
 SEASONS = range(2021, 2027)
 TIER_SEASON = 2026
+MEASURES_PATH = REPORT_TABLES / "umpire_all_measures.csv"
+# Each split: group column, groups in order, the two groups whose gap is
+# measured (older first), a label for titles and an output name.
+GROUP_SPLITS = (
+    {
+        "column": "age_group",
+        "groups": list(AGE_GROUPS),
+        "older": "55 and over",
+        "younger": "35 to 44",
+        "label": "Age",
+        "name": "age",
+        "who": "Umpires aged 55 and over",
+    },
+    {
+        "column": "experience_group",
+        "groups": list(EXPERIENCE_GROUPS),
+        "older": "More than 20 years",
+        "younger": "0 to 3 years",
+        "label": "Years in MLB",
+        "name": "years_in_mlb",
+        "who": "Umpires with more than 20 years in MLB",
+    },
+)
 
 
 def make_monthly_accuracy() -> pd.DataFrame:
@@ -427,6 +455,219 @@ def save_tier_learning_curve() -> pd.DataFrame:
     return by_tier
 
 
+def load_group_pitches() -> pd.DataFrame:
+    """Return 2026 called pitches with month and umpire age and years.
+
+    Groups are read from umpire_all_measures.csv (written by
+    age_experience_summary.py), not worked out again. Only umpires with
+    10 or more plate games are kept.
+    """
+    if not MEASURES_PATH.exists():
+        raise FileNotFoundError(
+            f"{MEASURES_PATH} not found. Run "
+            "src/age_experience_summary.py first."
+        )
+    pitches = load_tier_pitches()
+    measures = pd.read_csv(MEASURES_PATH)
+    measures = measures.loc[
+        measures["season"].eq(TIER_SEASON)
+        & measures["qualifies"].astype(bool),
+        ["official_id", "age_group", "experience_group"],
+    ]
+    measures["official_id"] = measures["official_id"].astype("Int64")
+    return pitches.merge(
+        measures, on="official_id", how="inner", validate="many_to_one"
+    )
+
+
+def umpire_month_counts(pitches: pd.DataFrame, column: str) -> pd.DataFrame:
+    """Count called and correct calls per umpire, month and group."""
+    return (
+        pitches.dropna(subset=[column])
+        .groupby([column, "official_id", "month"])
+        .agg(
+            called_pitches=("is_call_correct", "size"),
+            correct_calls=("is_call_correct", "sum"),
+        )
+        .reset_index()
+    )
+
+
+def group_month_table(counts: pd.DataFrame, split: dict) -> pd.DataFrame:
+    """Pool the umpires of each group into monthly accuracy."""
+    column = split["column"]
+    table = (
+        counts.groupby([column, "month"])
+        .agg(
+            umpires=("official_id", "nunique"),
+            called_pitches=("called_pitches", "sum"),
+            correct_calls=("correct_calls", "sum"),
+        )
+        .reset_index()
+        .rename(columns={column: "group"})
+    )
+    table.insert(0, "split", split["label"])
+    table["group_umpires"] = table["group"].map(
+        counts.groupby(column)["official_id"].nunique()
+    )
+    table["group"] = pd.Categorical(
+        table["group"], categories=split["groups"], ordered=True
+    )
+    table = table.sort_values(["group", "month"])
+    table["group"] = table["group"].astype(str)
+    return add_rate_columns(table)
+
+
+def gap_ranges(counts: pd.DataFrame, split: dict) -> dict:
+    """Return the older-minus-younger gap in April and September.
+
+    Each 95% range comes from resampling whole umpires within each
+    group (2,000 times, seed 2026). The same draws are used for both
+    months, so the change in the gap gets a range too.
+    """
+    rng = np.random.default_rng(BOOTSTRAP_SEED)
+    first, last = min(MONTHS), max(MONTHS)
+    draws, points = {}, {}
+    for side in ("older", "younger"):
+        rows = counts.loc[counts[split["column"]].eq(split[side])]
+        wide = rows.pivot_table(
+            index="official_id",
+            columns="month",
+            values=["called_pitches", "correct_calls"],
+            fill_value=0,
+        )
+        called = wide["called_pitches"][[first, last]].to_numpy()
+        correct = wide["correct_calls"][[first, last]].to_numpy()
+        picks = rng.integers(
+            0, len(wide), size=(BOOTSTRAP_REPS, len(wide))
+        )
+        draws[side] = (
+            correct[picks].sum(axis=1) / called[picks].sum(axis=1) * 100
+        )
+        points[side] = correct.sum(axis=0) / called.sum(axis=0) * 100
+    gap = points["older"] - points["younger"]
+    gap_draws = draws["older"] - draws["younger"]
+    change_draws = gap_draws[:, 1] - gap_draws[:, 0]
+    low, high = np.percentile(gap_draws, [2.5, 97.5], axis=0)
+    change_low, change_high = np.percentile(change_draws, [2.5, 97.5])
+    return {
+        "split": split["label"],
+        "older_group": split["older"],
+        "younger_group": split["younger"],
+        "apr_gap_pp": gap[0],
+        "apr_gap_low_pp": low[0],
+        "apr_gap_high_pp": high[0],
+        "sep_gap_pp": gap[1],
+        "sep_gap_low_pp": low[1],
+        "sep_gap_high_pp": high[1],
+        "gap_change_pp": gap[1] - gap[0],
+        "gap_change_low_pp": change_low,
+        "gap_change_high_pp": change_high,
+    }
+
+
+def group_title(split: dict, gaps: dict) -> tuple[str, str]:
+    """State in plain words whether the older group caught up."""
+    if gaps["gap_change_low_pp"] > 0:
+        verdict = "caught up a clear amount by September"
+    elif gaps["gap_change_high_pp"] < 0:
+        verdict = "fell further behind by September"
+    else:
+        verdict = "were as far behind in September as in April"
+    title = f"{split['who']}\n{verdict}"
+    subtitle = (
+        f"Gap to {split['younger'].lower()}, in points of calls right: "
+        f"April {gaps['apr_gap_pp']:+.1f} (95% range "
+        f"{gaps['apr_gap_low_pp']:+.1f} to "
+        f"{gaps['apr_gap_high_pp']:+.1f}), September "
+        f"{gaps['sep_gap_pp']:+.1f} ({gaps['sep_gap_low_pp']:+.1f} to "
+        f"{gaps['sep_gap_high_pp']:+.1f})."
+    )
+    return title, subtitle
+
+
+def plot_group_curve(table: pd.DataFrame, split: dict, gaps: dict) -> None:
+    """Save one chart of monthly accuracy for the two compared groups."""
+    colours = {
+        split["younger"]: plot_style.SERIES[0],
+        split["older"]: plot_style.SERIES[1],
+    }
+    fig, ax = plot_style.new_figure(width=9, height=6, top=0.78)
+    offsets = (-0.05, 0.05)
+    for offset, name in zip(offsets, colours):
+        group = table.loc[table["group"].eq(name)]
+        accuracy = group["accuracy"].to_numpy() * 100
+        umpires = int(group["group_umpires"].iloc[0])
+        ax.errorbar(
+            group["month"] + offset,
+            accuracy,
+            yerr=[
+                accuracy - group["ci_low"].to_numpy() * 100,
+                group["ci_high"].to_numpy() * 100 - accuracy,
+            ],
+            color=colours[name],
+            marker="o",
+            linewidth=2.4,
+            capsize=2,
+            label=f"{name} ({umpires} umpires)",
+        )
+    ax.set_xticks(list(MONTHS), [MONTH_NAMES[m] for m in MONTHS])
+    ax.set_ylabel(
+        "Share of called pitches right (%)", color=plot_style.INK_MUTED
+    )
+    fig.subplots_adjust(bottom=0.2)
+    ax.legend(
+        frameon=False,
+        fontsize=10,
+        ncol=2,
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.08),
+    )
+    title, subtitle = group_title(split, gaps)
+    plot_style.add_title(fig, title, subtitle)
+    fig.text(
+        0.02,
+        0.02,
+        f"{TIER_SEASON} plate umpires with 10 or more plate games. Bars: "
+        "95% ranges for each month. Gap ranges come from resampling\n"
+        "whole umpires 2,000 times. Other groups are in "
+        f"accuracy_by_month_and_group_{TIER_SEASON}.csv.",
+        fontsize=8.5,
+        color=plot_style.INK_SECONDARY,
+    )
+    path = plot_style.save_figure(
+        fig, f"learning_curve_{TIER_SEASON}_by_{split['name']}"
+    )
+    plt.close(fig)
+    print(f"Saved {path.relative_to(PROJECT_DIR)}")
+    print(f"  title: {' '.join(title.split())}")
+    print(f"  {subtitle}")
+
+
+def save_group_learning_curves() -> pd.DataFrame:
+    """Save 2026 monthly accuracy by age and years-in-MLB group."""
+    pitches = load_group_pitches()
+    tables, gaps = [], []
+    for split in GROUP_SPLITS:
+        counts = umpire_month_counts(pitches, split["column"])
+        table = group_month_table(counts, split)
+        split_gaps = gap_ranges(counts, split)
+        plot_group_curve(table, split, split_gaps)
+        tables.append(table)
+        gaps.append(split_gaps)
+    table = pd.concat(tables, ignore_index=True)
+    path = REPORT_TABLES / f"accuracy_by_month_and_group_{TIER_SEASON}.csv"
+    table.to_csv(path, index=False)
+    print(f"Saved {path.relative_to(PROJECT_DIR)} ({len(table)} rows)")
+    gap_table = pd.DataFrame(gaps)
+    gap_path = REPORT_TABLES / f"group_gap_apr_sep_{TIER_SEASON}.csv"
+    gap_table.to_csv(gap_path, index=False)
+    print(f"Saved {gap_path.relative_to(PROJECT_DIR)}")
+    print("\nOlder-minus-younger gap, April and September (pts):")
+    print(gap_table.round(2).to_string(index=False))
+    return table
+
+
 def build_feedback_observations() -> pd.DataFrame:
     """Build first-15 versus next-15 game observations for 2025 and 2026."""
     required_paths = [GAMES_PATH, GAME_ACCURACY_PATH, PITCHES_PATH]
@@ -626,6 +867,7 @@ def main() -> None:
     save_monthly_table(monthly)
     save_monthly_change_table(monthly)
     save_tier_learning_curve()
+    save_group_learning_curves()
 
     observations = build_feedback_observations()
     print("\nEligible umpire observations:")
