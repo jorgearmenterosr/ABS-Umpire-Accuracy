@@ -20,17 +20,24 @@ Only umpires with 10 or more games behind the plate are shown. Ranges
 are 95% and come from drawing the umpires again 2,000 times (seed
 2026).
 
+The ten best and ten worst are listed twice. Once ranked by bad call
+ratio alone, as the 2019 study did. Once by the study's own rank, which
+allows for the number of games an umpire worked; that is the list in
+our notes of 18 December and the one for the slides.
+
 Tables (reports/tables)
-- bad_calls_by_umpire.csv: one row an umpire a season, with his rank.
+- bad_calls_by_umpire.csv: one row an umpire a season, with both ranks.
 - bad_calls_top_and_bottom.csv: the ten best and ten worst of the
-  newest season, each with an average row.
+  newest season by bad call ratio, each with an average row.
+- top_and_bottom_by_our_rank.csv: the same by the study's own rank.
 - bad_calls_trend.csv: the line through the umpires, every season: how
   much the bad call ratio rises for ten more years of age or of MLB.
 
 Figures (reports/figures)
 - bad_calls_by_years_in_mlb.png, bad_calls_by_age.png
 - bad_calls_age_and_years_3d.png
-- slide_top_and_bottom_10.png
+- slide_top_and_bottom_10.png (the study's own rank)
+- slide_top_and_bottom_10_by_bad_calls.png (ranked as in 2019)
 
 Run from the project folder:  python src/bad_call_charts.py
 """
@@ -57,6 +64,9 @@ DASH = "\u2013"
 TOP = f"Top {TOP_COUNT}"
 BOTTOM = f"Bottom {TOP_COUNT}"
 AVERAGE = "Average"
+# The two ways to rank: the column the umpires are put in order by.
+BY_BAD_CALLS = "rank"
+BY_OUR_RANK = "our_rank"
 # What umpires are lined up by: the column, and the words for it.
 DRIVERS = {
     "years_in_mlb": ("years_in_mlb", "Years in MLB"),
@@ -79,6 +89,7 @@ KEEP = [
     "plate_games",
     "called_pitches",
     "missed",
+    "rank_in_season",
 ]
 Y_LABEL = "Bad call ratio (wrong calls per 100 called pitches)"
 SAME_FORM = {
@@ -90,7 +101,9 @@ SAME_FORM = {
 def umpire_table(table: pd.DataFrame) -> pd.DataFrame:
     """Return the ranked umpires of every season with their ratio."""
     ranked = table.loc[table["qualifies"] & table["tier"].notna(), KEEP]
-    ranked = ranked.rename(columns={"missed": "bad_calls"})
+    names = {"missed": "bad_calls", "rank_in_season": "our_rank"}
+    ranked = ranked.rename(columns=names)
+    ranked["our_rank"] = ranked["our_rank"].astype(int)
     ratio = ranked["bad_calls"] / ranked["called_pitches"] * PERCENT
     ranked = ranked.assign(bad_call_ratio=ratio)
     ranked = ranked.sort_values(["season", "bad_call_ratio", "official_id"])
@@ -118,13 +131,15 @@ def average_row(part: pd.DataFrame, group: str) -> dict:
     }
 
 
-def top_and_bottom_table(umpires: pd.DataFrame, season: int) -> pd.DataFrame:
+def top_and_bottom_table(
+    umpires: pd.DataFrame, season: int, order: str = BY_BAD_CALLS
+) -> pd.DataFrame:
     """Return the ten best and the ten worst, each with an average row.
 
     The average bad call ratio is all the bad calls of the ten divided
     by all their called pitches. Age and years are plain averages.
     """
-    rows = umpires[umpires["season"] == season]
+    rows = umpires[umpires["season"] == season].sort_values(order)
     parts = []
     for group, part in (
         (TOP, rows.head(TOP_COUNT)),
@@ -133,7 +148,8 @@ def top_and_bottom_table(umpires: pd.DataFrame, season: int) -> pd.DataFrame:
         parts.append(part.assign(group=group))
         parts.append(pd.DataFrame([average_row(part, group)]))
     everyone = pd.DataFrame([average_row(rows, "All ranked umpires")])
-    return pd.concat([*parts, everyone], ignore_index=True)
+    table = pd.concat([*parts, everyone], ignore_index=True)
+    return table.assign(ranked_by=order)
 
 
 def slope_range(
@@ -189,6 +205,9 @@ def build(
     return {
         "bad_calls_by_umpire": umpires,
         "bad_calls_top_and_bottom": top_and_bottom_table(umpires, newest),
+        "top_and_bottom_by_our_rank": top_and_bottom_table(
+            umpires, newest, BY_OUR_RANK
+        ),
         "bad_calls_trend": trend_table(umpires),
     }
 
@@ -375,12 +394,13 @@ def blank(value: float, pattern: str) -> str:
     return DASH if pd.isna(value) else pattern.format(value)
 
 
-def rank_rows(part: pd.DataFrame) -> list:
+def rank_rows(part: pd.DataFrame, order: str) -> list:
     """Return the table rows of one group, its average row last.
 
     An average age is written only when every umpire's age is known:
     the ones without a birth date are mostly the newest, so an average
-    of the rest would look too old.
+    of the rest would look too old. By our own rank the last column is
+    the share of calls right, by bad calls it is the bad call ratio.
     """
     rows = []
     for row in part.itertuples():
@@ -391,49 +411,67 @@ def rank_rows(part: pd.DataFrame) -> list:
         years = (
             f"{row.years_in_mlb:.1f}" if average else f"{row.years_in_mlb:.0f}"
         )
+        measure = f"{row.bad_call_ratio:.2f}%"
+        if order == BY_OUR_RANK:
+            measure = f"{PERCENT - row.bad_call_ratio:.1f}%"
         rows.append(
             [
-                "" if average else f"{int(row.rank)}",
+                "" if average else f"{int(getattr(row, order))}",
                 row.official_name,
                 age,
                 years,
-                f"{row.bad_call_ratio:.2f}%",
+                measure,
             ]
         )
     return rows
 
 
+def picture_words(order: str, season: int) -> tuple[list, list, str]:
+    """Return the columns, the two headings and the note of the picture."""
+    if order == BY_OUR_RANK:
+        columns = [*RANK_COLUMNS[:-1], ("Calls\nright", 1.0, "right")]
+        headings = [
+            f"The top {TOP_COUNT} umpires of {season}",
+            f"The bottom {TOP_COUNT} umpires of {season}",
+        ]
+        note = (
+            "Calls right = share of called pitches called right.\nOur rank "
+            "allows for the number of games an umpire worked. Age on 1 "
+            "January. A dash: no birth date on file; an average age needs "
+            "all ten."
+        )
+        return columns, headings, note
+    headings = [
+        f"The {TOP_COUNT} with the fewest bad calls",
+        f"The {TOP_COUNT} with the most bad calls",
+    ]
+    note = (
+        "Bad call ratio = wrong calls per 100 called pitches.\nRank is by "
+        "bad call ratio alone, as in the 2019 study. Age on 1 January. A "
+        "dash: no birth date on file; an average age needs all ten."
+    )
+    return RANK_COLUMNS, headings, note
+
+
 def top_and_bottom_picture(table: pd.DataFrame) -> Figure:
     """Draw the ten best and the ten worst side by side, for a slide."""
     season = int(table["season"].iloc[0])
+    order = table["ranked_by"].iloc[0]
+    columns, headings, note = picture_words(order, season)
     fig, axes = slide_tables.new_table(
         SLIDE_WIDTH, TOP_COUNT + 1, panels=2, heading=True
     )
-    headings = {
-        TOP: (
-            f"The {TOP_COUNT} with the fewest bad calls",
-            plot_style.SERIES[0],
-        ),
-        BOTTOM: (
-            f"The {TOP_COUNT} with the most bad calls",
-            plot_style.SERIES[1],
-        ),
-    }
-    for ax, (group, (heading, color)) in zip(
-        axes, headings.items(), strict=True
-    ):
+    groups = zip((TOP, BOTTOM), headings, plot_style.SERIES[:2], strict=True)
+    for ax, (group, heading, color) in zip(axes, groups, strict=True):
         part = table[table["group"] == group]
-        slide_tables.draw_table(ax, RANK_COLUMNS, rank_rows(part))
+        slide_tables.draw_table(ax, columns, rank_rows(part, order))
         slide_tables.panel_heading(ax, heading, color)
     least = umpire_tiers.MIN_PLATE_GAMES
     ranked = int(table["ranked_umpires"].max())
     slide_tables.add_note(
         fig,
         f"{season} regular season, before any challenge. {ranked} plate "
-        f"umpires with {least} or more games. Bad call ratio = wrong calls "
-        "per 100 called pitches.\nRank is by bad call ratio alone, as in "
-        "the 2019 study. Age on 1 January. A dash: no birth date on file; "
-        "an average age needs all ten.",
+        f"umpires with {least} or more games. {note}",
     )
     return fig
 
@@ -449,6 +487,9 @@ def make_figures(tables: dict[str, pd.DataFrame]) -> dict[str, Figure]:
         "bad_calls_by_age": plot_trend(umpires, trends, "age"),
         "bad_calls_age_and_years_3d": plot_three_d(umpires),
         "slide_top_and_bottom_10": top_and_bottom_picture(
+            tables["top_and_bottom_by_our_rank"]
+        ),
+        "slide_top_and_bottom_10_by_bad_calls": top_and_bottom_picture(
             tables["bad_calls_top_and_bottom"]
         ),
     }
@@ -464,7 +505,11 @@ def main() -> None:
     umpire_tiers.save(tables)
     for fig in make_figures(tables).values():
         plt.close(fig)
-    for name in ("bad_calls_top_and_bottom", "bad_calls_trend"):
+    for name in (
+        "bad_calls_top_and_bottom",
+        "top_and_bottom_by_our_rank",
+        "bad_calls_trend",
+    ):
         print()
         print(
             tables[name].to_string(index=False, float_format="{:.3f}".format)
